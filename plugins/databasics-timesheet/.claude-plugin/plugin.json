@@ -1,6 +1,6 @@
 {
   "name": "databasics-timesheet",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Draft your weekly Databasics timesheet from Jira, Linear and git activity. Creates drafts only; you submit manually.",
   "author": { "name": "JuanD0958" }
 }

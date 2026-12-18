@@ -32,6 +32,7 @@ $S login                  # prompts for username and password (hidden); run it y
 $S projects               # lists the projects you billed recently
 $S select-project --project <level1> --task <level3> --paycode <code>
 $S doctor                 # everything should be ok
+$S create-week --date <any day of a new week>   # opens the week and adds your project line (new weeks only)
 ```
 
 Then ask Claude: *"draft my timesheet for this week"* (the `timesheet` skill takes over).
@@ -74,5 +75,5 @@ python3 -m unittest discover -s tests    # offline, no credentials needed
 
 - More activity sources behind one record format: Grimoire tasks (only repos you list), then meetings
   (Teams calendar).
-- Adding a project line from the CLI (currently done in the Databasics UI).
+- Adding lines other than your project's (e.g. holiday codes) from the CLI.
 - Use from a Grimoire custom workflow with approval stages.

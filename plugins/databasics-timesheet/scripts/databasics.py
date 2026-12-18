@@ -27,7 +27,8 @@ URI_SAFE = "-_.!~*'()"  # characters JavaScript's encodeURIComponent leaves alon
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0 Safari/537.36")
 DEFAULT_TZ = "(GMT-05:00) Eastern Time (US & Canada)"
-EDITABLE = ("H", "N")  # draft / not yet submitted
+EDITABLE = ("H", "N", "O")  # Draft, New, Open: not yet submitted. R (Released) and A (Approved) are not.
+STATUS_NAMES = {"N": "New", "H": "Draft", "O": "Open", "R": "Released (submitted)", "A": "Approved"}
 CONFIG_KEYS = ("base_url", "timezone", "weekly_target", "project")
 
 
@@ -320,6 +321,10 @@ def line_view(rows):
     return list(lines.values())
 
 
+def status_label(code):
+    return f"{code} ({STATUS_NAMES[code]})" if code in STATUS_NAMES else f"{code} (unknown)"
+
+
 def find_line(lines, project):
     """lineNo of the line matching the configured project, or None."""
     for ln in lines:
@@ -414,7 +419,8 @@ def cmd_week(c, a):
     lines = line_view(c.rows(p["startDate"], p["endDate"]))
     proj = settings()["project"]
     print(json.dumps({"period": {"start": p["startDate"], "end": p["endDate"], "status": p["currentStatusCode"],
-                                 "location": p["locationCode"]},
+                                 "location": p["locationCode"],
+                                 "statusName": STATUS_NAMES.get(p["currentStatusCode"], "unknown")},
                       "editable": p["currentStatusCode"] in EDITABLE,
                       "configuredProjectLine": find_line(lines, proj) if proj else None,
                       "total": sum(l["total"] for l in lines), "lines": lines}, indent=1))
@@ -436,11 +442,65 @@ def cmd_projects(c, a):
     print(json.dumps(sorted(cat.values(), key=lambda e: -e["hours"]), indent=1))
 
 
-def cmd_select_project(a):
-    cfg = load_config()
-    cfg["project"] = {"level1Id": a.project, "level3Id": a.task, "payCodeId": a.paycode}
-    save_config(cfg)
-    print(json.dumps({"ok": True, "project": cfg["project"], "path": config_path()}))
+def recent_lines(c, weeks):
+    r = c.call("timesheet/findwithstatus.json", {"start": 0, "limit": 20, "loginId": c.emp, "loginUserType": "U",
+               "total": 0, "groupid": "", "teamType": "P", "employeeId": c.emp, "status": "NN",
+               "startdate": "", "enddate": "", "future": 1, "past": weeks})
+    for per in r["data"]:
+        for ln in line_view(c.rows(per["startDate"], per["endDate"])):
+            yield ln
+
+
+def cmd_select_project(c, a):
+    """Remember the project, including the full ids copied from a week where it was already billed
+    (create-week needs them to add the line to a new sheet)."""
+    want = {"level1Id": a.project, "level3Id": a.task, "payCodeId": a.paycode}
+    for ln in recent_lines(c, a.weeks):
+        if find_line([ln], want) is not None:
+            cfg = load_config()
+            cfg["project"] = {**want, "ids": ln["ids"]}
+            save_config(cfg)
+            print(json.dumps({"ok": True, "project": cfg["project"], "path": config_path()}))
+            return
+    die("That project/task/paycode was not found in your recent weeks. Run `projects` and copy the values, "
+        "or raise --weeks.")
+
+
+def add_line(c, start, end, ids, locked):
+    """What the UI sends to add a project line: updatetimesheetline with lineNo=0 and no hours."""
+    clean = lambda v: "" if v in (None, "N/A") else v
+    return c.call("timesheet/updatetimesheetline.json", {
+        "timeModified": "false", "ownerId": c.emp, "startDateForDisplay": start,
+        "reportingPeriodStartDate": start, "reportingPeriodEndDate": end, "lineNo": 0,
+        "changedHours": "", "changedDays": "", "payCodeId": ids["payCodeId"],
+        "level1Id": ids["level1Id"], "level2Id": ids["level2Id"], "level3Id": ids["level3Id"],
+        "level4Id": clean(ids.get("level4Id")), "operatingUnitId": ids["operatingUnitId"],
+        "departmentId": ids["departmentId"], "locationId": ids["locationId"], "functionId": ids["functionId"],
+        "isAddNew": "", "lockedDate": locked, "loginUserId": c.emp, "wbsModified": "true",
+        "loginUserType": "U", "notes": ""})
+
+
+def cmd_create_week(c, a):
+    """Open a new week's sheet and add the selected project's line. Idempotent: does nothing if the line exists."""
+    p = c.period(a.date)
+    start, end = p["startDate"], p["endDate"]
+    if p["currentStatusCode"] not in EDITABLE:
+        die(f"Timesheet status is {status_label(p['currentStatusCode'])}; refusing to edit")
+    proj = settings()["project"]
+    if not proj:
+        die("No project selected. Run `projects`, then `select-project`.")
+    existing = find_line(line_view(c.rows(start, end)), proj)
+    if existing is not None:
+        print(json.dumps({"created": False, "line": existing, "period": [start, end],
+                          "note": "The project line already exists; nothing to do."}))
+        return
+    if not proj.get("ids"):
+        die("The selected project has no saved ids. Run `select-project` again.")
+    locked = c.open_sheet(start, end)
+    r = add_line(c, start, end, proj["ids"], locked)
+    line = find_line(line_view(c.rows(start, end)), proj)
+    print(json.dumps({"created": line is not None, "success": r.get("success"), "line": line,
+                      "period": [start, end], "note": "Hours are not set yet; run plan-hours and set-hours."}))
 
 
 def cmd_plan_hours(c, a):
@@ -474,7 +534,7 @@ def cmd_set_hours(c, a):
     p = c.period(a.date)
     start, end = p["startDate"], p["endDate"]
     if p["currentStatusCode"] not in EDITABLE:
-        die(f"Timesheet status is {p['currentStatusCode']}; refusing to edit")
+        die(f"Timesheet status is {status_label(p['currentStatusCode'])}; refusing to edit")
     lines = line_view(c.rows(start, end))
     line = resolve_line(c, a, lines)
     ids = next(l for l in lines if l["lineNo"] == line)["ids"]
@@ -497,7 +557,7 @@ def cmd_set_hours(c, a):
 def cmd_add_note(c, a):
     p = c.period(a.date)
     if p["currentStatusCode"] not in EDITABLE:
-        die(f"Timesheet status is {p['currentStatusCode']}; refusing to edit")
+        die(f"Timesheet status is {status_label(p['currentStatusCode'])}; refusing to edit")
     line = resolve_line(c, a, line_view(c.rows(p["startDate"], p["endDate"])))
     locked = c.open_sheet(p["startDate"], p["endDate"])
     r = c.call("timesheet/inserttimesheetnote.json", {
@@ -510,7 +570,7 @@ def cmd_add_note(c, a):
 def cmd_save_draft(c, a):
     p = c.period(a.date or dt.date.today().isoformat())
     if p["currentStatusCode"] not in EDITABLE:
-        die(f"Timesheet status is {p['currentStatusCode']}; refusing to edit")
+        die(f"Timesheet status is {status_label(p['currentStatusCode'])}; refusing to edit")
     locked = c.open_sheet(p["startDate"], p["endDate"])
     r = c.call("timesheet/hold.json", {"ownerId": c.emp, "isapprover": "false", "isproxy": "false",
                "reportingPeriodEndDate": p["endDate"], "lockedDate": locked, "loginId": c.emp,
@@ -527,7 +587,10 @@ def build_parser():
     s = sub.add_parser("select-project")
     for flag in ("--project", "--task", "--paycode"):
         s.add_argument(flag, required=True)
-    s.set_defaults(f=cmd_select_project, client=False)
+    s.add_argument("--weeks", type=int, default=12, help="how far back to look for the project's ids")
+    s.set_defaults(f=cmd_select_project, client=True)
+    s = sub.add_parser("create-week"); s.add_argument("--date", required=True)
+    s.set_defaults(f=cmd_create_week, client=True)
     s = sub.add_parser("login"); s.set_defaults(f=cmd_login, client=True)
     s = sub.add_parser("check"); s.add_argument("--date"); s.set_defaults(f=cmd_check, client=True)
     s = sub.add_parser("week"); s.add_argument("--date"); s.set_defaults(f=cmd_week, client=True)

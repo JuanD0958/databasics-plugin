@@ -16,7 +16,8 @@ CLI: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/databasics.py <command>` (JSON outpu
 | `config [--set key=value]` | Show or set `base_url`, `timezone`, `weekly_target` |
 | `login` | Interactive; the USER runs it in their own terminal |
 | `projects [--weeks N]` | Project/task lines the user billed recently (read-only) |
-| `select-project --project P --task T --paycode C` | Remember the user's project (stored in config) |
+| `select-project --project P --task T --paycode C` | Remember the user's project (stored in config, with the ids copied from a week where it was billed) |
+| `create-week --date D` | Open a new week and add the project line (writes; ask first). Does nothing if the line exists |
 | `week [--date D]` | Period, status, lines, hours per day (read-only) |
 | `plan-hours [--date D] [--days d1,d2] [--target H]` | Spread the weekly target across days (read-only) |
 | `set-hours --date D --hours H [--line N]` | Set hours for one day (default: the selected project's line) |
@@ -37,9 +38,11 @@ CLI: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/databasics.py <command>` (JSON outpu
 
 ## Each week
 
-1. **Pick the week.** Default to the current period (Sat-Fri) or ask. Run `week`. If `editable` is false
-   the sheet is submitted/approved: stop. If `configuredProjectLine` is null, ask the user to add the
-   project line in the UI first (this client cannot add lines).
+1. **Pick the week.** Default to the current period (Sat-Fri) or ask. Run `week` and read `statusName`:
+   New, Draft and Open are editable. **Released (submitted) and Approved are not: stop** and tell the user.
+   If `configuredProjectLine` is null the week has no line for the user's project yet (a brand-new week):
+   say so, ask for confirmation, then run `create-week --date D`. It opens the sheet and adds the line, with
+   no hours. Run `week` again to confirm `configuredProjectLine` is set.
 2. **Gather activity** for the period (user's local time):
    - **Jira / Linear:** use the Jira and Linear plugins/MCP tools already installed in the user's Claude Code
      (issues assigned to or updated by the user, status transitions, comments in the period). If neither is
@@ -55,7 +58,7 @@ CLI: `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/databasics.py <command>` (JSON outpu
 
 ## Caveats
 
-- `set-hours` only edits **existing lines**. A new project/task line (e.g. a holiday code) must be added in the UI.
+- `create-week` adds only the user's selected project line. Other lines (e.g. a holiday code) must be added in the UI.
 - `add-note` has not been exercised against the live site much; try one note first and have the user check it.
 - Holidays and leave: don't log work hours on them; ask the user.
 - Login modes other than username/password (SSO, 2FA) are not supported.
