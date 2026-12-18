@@ -1,0 +1,28 @@
+# Captured traffic: contains credentials, session tokens and personal data
+*.har
+har-raw/
+har-redacted/
+captures/
+
+# Secrets and local config
+.env
+.env.*
+*.env
+*.pem
+*.key
+secrets*
+cookies*
+state.json
+config.json
+.databasics/
+
+# Python / OS / editors
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.idea/
+.vscode/
+
+# Docs and skills are Markdown; a global "*.md" ignore must not hide them
+!*.md

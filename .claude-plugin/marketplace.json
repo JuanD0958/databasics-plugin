@@ -1,0 +1,11 @@
+{
+  "name": "databasics",
+  "owner": { "name": "JuanD0958" },
+  "plugins": [
+    {
+      "name": "databasics-timesheet",
+      "source": "./plugins/databasics-timesheet",
+      "description": "Draft your weekly Databasics timesheet from Jira, Linear and git activity. Drafts only; you submit manually."
+    }
+  ]
+}
