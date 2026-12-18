@@ -70,6 +70,17 @@ def parse_project(value):
     return {"level1Id": parts[0], "level3Id": parts[1],"payCodeId": parts[2]}
 
 
+def normalize_base_url(url):
+    """Accept what people paste from the browser: drop the query, fragment, trailing slash and the
+    login page itself (`/databasics.ext`), leaving `https://<host>/<tenant-path>`."""
+    url = (url or "").strip()
+    parts = urllib.parse.urlsplit(url)
+    path = re.sub(r"/databasics\.ext$", "", parts.path.rstrip("/"))
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return url.rstrip("/")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
+
+
 def settings(cfg=None):
     """Effective settings: environment beats the config file beats defaults."""
     cfg = load_config() if cfg is None else cfg
@@ -80,7 +91,7 @@ def settings(cfg=None):
     except ValueError:
         target = 40.0
     return {
-        "base_url": (env("DATABASICS_BASE_URL") or cfg.get("base_url") or "").rstrip("/"),
+        "base_url": normalize_base_url(env("DATABASICS_BASE_URL") or cfg.get("base_url") or ""),
         "timezone": env("DATABASICS_TIMEZONE") or cfg.get("timezone") or DEFAULT_TZ,
         "weekly_target": target,
         "project": project,
@@ -208,8 +219,14 @@ class Client:
         self.jar.clear()
         self.source_key = self.state["sourceKey"] = f"{uuid.uuid4()}-{int(time.time()*1000)}"
         # Step 0: load the login page so the server issues its session cookies.
-        self.opener.open(urllib.request.Request(self.base + "/databasics.ext", headers={"User-Agent": UA}),
-                         timeout=30).read()
+        try:
+            self.opener.open(urllib.request.Request(self.base + "/databasics.ext", headers={"User-Agent": UA}),
+                             timeout=30).read()
+        except urllib.error.HTTPError as e:
+            die(f"Could not load the login page at {self.base}/databasics.ext (HTTP {e.code}). "
+                "Check base_url: it should be https://<host>/<tenant-path> without a page name.")
+        except urllib.error.URLError as e:
+            die(f"Could not reach {self.base}: {e.reason}")
         # Step 1: pre-login. The browser sends the literal header "null"; the server replies
         # with the login mode and the CSRF token to use for the real login.
         self.state["csrf"] = "null"

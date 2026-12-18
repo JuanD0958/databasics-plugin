@@ -25,7 +25,7 @@ Each user does this once. Nothing company-specific lives in this repository.
 
 ```bash
 S="python3 <plugin dir>/scripts/databasics.py"     # inside Claude Code: ${CLAUDE_PLUGIN_ROOT}/scripts/databasics.py
-$S config --set base_url=https://<host>/<tenant-path>   # your team's Databasics URL
+$S config --set base_url=https://<host>/<tenant-path>   # the site root, without a page name: copy the browser URL and drop /databasics.ext
 $S config --set timezone="(GMT-05:00) Eastern Time (US & Canada)"   # optional, label as shown at login
 $S config --set weekly_target=40                         # optional, default 40
 $S login                  # prompts for username and password (hidden); run it yourself

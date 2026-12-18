@@ -107,6 +107,13 @@ class Config(unittest.TestCase):
             self.assertEqual((s["base_url"], s["weekly_target"]), ("https://env.example/y", 37.5))
             self.assertEqual(s["project"], {"level1Id": "P1", "level3Id": "T1", "payCodeId": "REG"})
 
+    def test_base_url_is_normalized(self):
+        want = "https://h.example/t"
+        for given in ("https://h.example/t", "https://h.example/t/", "https://h.example/t/databasics.ext",
+                      "  https://h.example/t/databasics.ext?x=1#top ", "https://h.example/t/databasics.ext/"):
+            self.assertEqual(d.normalize_base_url(given), want, given)
+        self.assertEqual(d.normalize_base_url("not a url/"), "not a url")
+
     def test_bad_project_env_is_ignored(self):
         self.assertIsNone(d.parse_project("only/two"))
 
