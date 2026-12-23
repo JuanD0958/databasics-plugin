@@ -16,9 +16,13 @@ DATABASICS_CONFIG). Each key can also come from an environment variable, which w
   base_url       DATABASICS_BASE_URL        required, no default
   timezone       DATABASICS_TIMEZONE        label sent at login (default: Eastern Time)
   weekly_target  DATABASICS_WEEKLY_TARGET   hours per week (default 40)
+  daily_max      DATABASICS_DAILY_MAX       max hours on one work day (default: no cap)
+  repos          (config only)              git repos to scan; `config --set repos=/a,/b`
   project        DATABASICS_PROJECT         "<level1Id>/<level3Id>/<payCodeId>"
-DATABASICS_USER / DATABASICS_PASSWORD, if both set, allow silent re-login. Prefer `login`: an
-environment variable is readable by every process you start.
+Silent re-login when the session expires uses, in order: DATABASICS_USER / DATABASICS_PASSWORD, then the
+credentials file (~/.config/databasics/credentials, or DATABASICS_CREDENTIALS; plain text, must be mode 600,
+created by `login --remember`, removed by `login --forget`). Without either, run `login` yourself in a separate
+terminal. An environment variable is readable by every process you start.
 """
 import argparse, base64, datetime as dt, getpass, http.cookiejar, json, os, re
 import sys, time, urllib.error, urllib.parse, urllib.request, uuid
@@ -29,7 +33,7 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 DEFAULT_TZ = "(GMT-05:00) Eastern Time (US & Canada)"
 EDITABLE = ("H", "N", "O")  # Draft, New, Open: not yet submitted. R (Released) and A (Approved) are not.
 STATUS_NAMES = {"N": "New", "H": "Draft", "O": "Open", "R": "Released (submitted)", "A": "Approved"}
-CONFIG_KEYS = ("base_url", "timezone", "weekly_target", "project")
+CONFIG_KEYS = ("base_url", "timezone", "weekly_target", "daily_max", "repos", "project")
 
 
 def die(msg, code=1):
@@ -91,10 +95,17 @@ def settings(cfg=None):
         target = float(env("DATABASICS_WEEKLY_TARGET") or cfg.get("weekly_target") or 40)
     except ValueError:
         target = 40.0
+    try:
+        daily_max = float(env("DATABASICS_DAILY_MAX") or cfg.get("daily_max") or 0) or None
+    except ValueError:
+        daily_max = None
+    repos = cfg.get("repos")
     return {
         "base_url": normalize_base_url(env("DATABASICS_BASE_URL") or cfg.get("base_url") or ""),
         "timezone": env("DATABASICS_TIMEZONE") or cfg.get("timezone") or DEFAULT_TZ,
         "weekly_target": target,
+        "daily_max": daily_max,  # max hours on one day; None = no cap
+        "repos": repos if isinstance(repos, list) else [],  # git repos to scan for activity
         "project": project,
     }
 
@@ -107,9 +118,52 @@ def require_base_url():
     return base
 
 
+def credentials_path():
+    return os.environ.get("DATABASICS_CREDENTIALS") or os.path.join(os.path.dirname(config_path()), "credentials")
+
+
+def read_credentials_file(path=None):
+    """(user, password, problem) from the credentials file: `KEY=VALUE` lines, `#` comments. The file is
+    refused (problem set, no secrets returned) unless only its owner can read it (mode 600)."""
+    path = path or credentials_path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None, None  # no file: not an error
+    if st.st_mode & 0o077:
+        return None, None, (f"{path} is readable by other users (mode {oct(st.st_mode & 0o777)}); "
+                            f"run: chmod 600 {path}")
+    vals = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, _, v = line.partition("=")
+                    vals[k.strip()] = v.strip().strip("'\"")
+    except OSError as e:
+        return None, None, f"cannot read {path}: {e.strerror}"
+    return vals.get("DATABASICS_USER"), vals.get("DATABASICS_PASSWORD"), None
+
+
 def env_creds():
+    """Credentials for silent re-login: environment variables first, then the credentials file."""
     u, p = os.environ.get("DATABASICS_USER"), os.environ.get("DATABASICS_PASSWORD")
-    return (u, p) if u and p else None
+    if u and p:
+        return (u, p)
+    fu, fp, _ = read_credentials_file()
+    return (fu, fp) if fu and fp else None
+
+
+def write_credentials_file(user, password, path=None):
+    """Create the credentials file with mode 600 from the start (never briefly world-readable)."""
+    path = path or credentials_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"DATABASICS_USER={user}\nDATABASICS_PASSWORD={password}\n")
+    os.chmod(path, 0o600)  # also tightens a file that already existed with looser permissions
+    return path
 
 
 # -- request encoding (port of the web app) -------------------------------
@@ -214,8 +268,11 @@ class Client:
         if not (user and pw):
             creds = env_creds()
             if not creds:
-                die("Not logged in or session expired. Run in your terminal: "
-                    f"python3 {os.path.abspath(__file__)} login")
+                _, _, problem = read_credentials_file()
+                die("Not logged in or session expired. Open a separate terminal window (not this chat's `!` "
+                    f"prompt, which has no interactive terminal) and run: python3 {os.path.abspath(__file__)} login"
+                    " --remember   (--remember stores the password in a private file so later logins are silent)"
+                    + (f". Note: {problem}" if problem else ""))
             user, pw = creds
         self.jar.clear()
         self.source_key = self.state["sourceKey"] = f"{uuid.uuid4()}-{int(time.time()*1000)}"
@@ -316,6 +373,8 @@ def line_view(rows):
             "hours": {}})
         if r.get("eventDate") and r.get("value"):
             ln["hours"][r["eventDate"]] = r["value"]
+        if r.get("eventDate") and r.get("notes"):  # the rows usually carry no note text; show it if they do
+            ln.setdefault("notes", {})[r["eventDate"]] = r["notes"]
     for ln in lines.values():
         ln["total"] = sum(ln["hours"].values())
     return list(lines.values())
@@ -335,15 +394,26 @@ def find_line(lines, project):
     return None
 
 
-def distribute_hours(target, days, step=0.5):
+def line_for_paycode(lines, project, paycode):
+    """lineNo of the line for the configured project's level1/level3 under another pay code
+    (e.g. LV-01 Holiday on the same project and task), or None."""
+    return find_line(lines, {**project, "payCodeId": paycode})
+
+
+def distribute_hours(target, days, step=0.5, max_per_day=None):
     """Spread `target` hours evenly over `days` in multiples of `step`; leftovers go to the
-    earliest days. Deterministic: the result always sums to the target rounded to `step`."""
+    earliest days. Deterministic: the result always sums to the target rounded to `step`.
+    Raises ValueError if `max_per_day` would be exceeded (add days or lower the target instead)."""
     days = sorted(dict.fromkeys(days))
     if not days:
         return {}
     units = round(target / step)
     base, extra = divmod(units, len(days))
-    return {d: (base + (1 if i < extra else 0)) * step for i, d in enumerate(days)}
+    out = {d: (base + (1 if i < extra else 0)) * step for i, d in enumerate(days)}
+    if max_per_day and max(out.values()) > max_per_day:
+        raise ValueError(f"{target}h over {len(days)} day(s) needs up to {max(out.values())}h a day, "
+                         f"more than the {max_per_day}h daily maximum")
+    return out
 
 
 def weekdays(start, end):
@@ -363,19 +433,40 @@ def cmd_config(a):
         if not sep or key not in CONFIG_KEYS or key == "project":
             die(f"Use --set key=value with key in {[k for k in CONFIG_KEYS if k != 'project']} "
                 "(choose the project with select-project)")
-        cfg[key] = float(value) if key == "weekly_target" else value
+        if key in ("weekly_target", "daily_max"):
+            try:
+                cfg[key] = float(value)
+            except ValueError:
+                die(f"{key} must be a number of hours")
+        elif key == "repos":  # comma-separated paths; an empty value clears the list
+            cfg[key] = [os.path.expanduser(v.strip()) for v in value.split(",") if v.strip()]
+        else:
+            cfg[key] = value
     if a.set:
         save_config(cfg)
     print(json.dumps({"path": config_path(), "config": cfg, "effective": settings(cfg)}, indent=1))
 
 
 def cmd_login(c, a):
+    if a.forget:
+        path = credentials_path()
+        try:
+            os.remove(path)
+            print(json.dumps({"ok": True, "removed": path}))
+        except FileNotFoundError:
+            print(json.dumps({"ok": True, "removed": None, "note": "no credentials file"}))
+        return
     if not sys.stdin.isatty():
-        die("login needs an interactive terminal (it prompts for your password). Run it yourself, not via Claude.")
+        die("login needs an interactive terminal (it prompts for your password). Open a separate terminal window "
+            "and run it there; the `!` prompt inside Claude Code has no interactive terminal. Never via Claude.")
     user = input(f"Databasics username [{c.state.get('user','')}]: ").strip() or c.state.get("user", "")
     pw = getpass.getpass("Databasics password (hidden): ")
     c.login(user, pw)
-    print(json.dumps({"ok": True, "employeeId": c.emp, "next": "run `projects`, then `select-project`"}))
+    out = {"ok": True, "employeeId": c.emp, "next": "run `projects`, then `select-project`"}
+    if a.remember:  # only after a successful login, so a typo is never stored
+        out["credentials_file"] = write_credentials_file(user, pw)
+        out["note"] = "stored in plain text, mode 600; remove it with `login --forget`"
+    print(json.dumps(out))
 
 
 def cmd_check(c, a):
@@ -394,6 +485,12 @@ def cmd_doctor(a):
         print(json.dumps({"ok": False, "checks": checks}, indent=1))
         return
     add("project selected", bool(s["project"]), "" if s["project"] else "run: projects, then select-project")
+    _, _, cred_problem = read_credentials_file()
+    have = bool(env_creds())
+    add("silent re-login available", not cred_problem,
+        cred_problem or ("credentials found" if have else
+                         "no stored credentials: an expired session needs `login` in a separate terminal "
+                         "(use `login --remember` to store them)"))
     c = Client()
     add("session cookie present", bool(c.state.get("employeeId")), "" if c.state.get("employeeId") else "run: login")
     if c.state.get("employeeId"):
@@ -503,16 +600,65 @@ def cmd_create_week(c, a):
                       "period": [start, end], "note": "Hours are not set yet; run plan-hours and set-hours."}))
 
 
+def cmd_add_line(c, a):
+    """Add a line for the selected project/task under another pay code (e.g. LV-01 Holiday) without
+    changing the saved project. The ids come from a week where that pay code was already billed.
+    Idempotent: does nothing if the line exists."""
+    p = c.period(a.date)
+    start, end = p["startDate"], p["endDate"]
+    if p["currentStatusCode"] not in EDITABLE:
+        die(f"Timesheet status is {status_label(p['currentStatusCode'])}; refusing to edit")
+    proj = settings()["project"]
+    if not proj:
+        die("No project selected. Run `projects`, then `select-project`.")
+    want = {**proj, "payCodeId": a.paycode}
+    existing = find_line(line_view(c.rows(start, end)), want)
+    if existing is not None:
+        print(json.dumps({"created": False, "line": existing, "period": [start, end],
+                          "note": "That line already exists; nothing to do."}))
+        return
+    ids = next((ln["ids"] for ln in recent_lines(c, a.weeks) if find_line([ln], want) is not None), None)
+    if ids is None:
+        die(f"{proj['level1Id']}/{proj['level3Id']}/{a.paycode} was not found in your last {a.weeks} weeks, so its "
+            "ids are unknown. Run `projects` to see what you billed, or raise --weeks, or add the line in the UI.")
+    locked = c.open_sheet(start, end)
+    r = add_line(c, start, end, ids, locked)
+    line = find_line(line_view(c.rows(start, end)), want)
+    print(json.dumps({"created": line is not None, "success": r.get("success"), "line": line, "period": [start, end],
+                      "note": "Hours are not set yet; run set-hours with --paycode " + a.paycode}))
+
+
 def cmd_plan_hours(c, a):
-    """Spread the weekly target across the given days (default Mon-Fri of the period)."""
+    """Spread the weekly target across the given days (default Mon-Fri of the period).
+    --holidays reserves hours for holiday days (booked on their own pay-code line) and removes those days
+    from the work days; --daily-max (or config daily_max) caps the hours on any one work day."""
     p = c.period(a.date or dt.date.today().isoformat())
+    holidays = [d.strip() for d in a.holidays.split(",") if d.strip()] if a.holidays else []
     days = [d.strip() for d in a.days.split(",") if d.strip()] if a.days else weekdays(p["startDate"], p["endDate"])
-    for d in days:
+    days = [d for d in days if d not in holidays]
+    for d in days + holidays:
         if not (p["startDate"] <= d <= p["endDate"]):
             die(f"{d} is outside the period {p['startDate']}..{p['endDate']}")
-    target = a.target if a.target is not None else settings()["weekly_target"]
-    print(json.dumps({"period": [p["startDate"], p["endDate"]], "target": target,
-                      "hours": distribute_hours(target, days)}, indent=1))
+    s = settings()
+    target = a.target if a.target is not None else s["weekly_target"]
+    cap = a.daily_max if a.daily_max is not None else s["daily_max"]
+    holiday_total = a.holiday_hours * len(holidays)
+    work_target = target - holiday_total
+    if work_target < 0:
+        die(f"Holiday hours ({holiday_total}) exceed the weekly target ({target})")
+    try:
+        hours = distribute_hours(work_target, days, max_per_day=cap)
+    except ValueError as e:
+        die(str(e))
+    if work_target and not days:
+        die("No work days left to carry the hours; pass --days")
+    out = {"period": [p["startDate"], p["endDate"]], "target": target, "hours": hours}
+    if holidays:
+        out["holidays"] = {d: a.holiday_hours for d in sorted(holidays)}
+        out["work_target"] = work_target
+    if cap:
+        out["daily_max"] = cap
+    print(json.dumps(out, indent=1))
 
 
 def resolve_line(c, a, lines):
@@ -523,9 +669,12 @@ def resolve_line(c, a, lines):
     proj = settings()["project"]
     if not proj:
         die("No project selected. Run `projects`, then `select-project`, or pass --line.")
-    ln = find_line(lines, proj)
+    code = getattr(a, "paycode", None)
+    ln = line_for_paycode(lines, proj, code) if code else find_line(lines, proj)
     if ln is None:
-        die("The selected project has no line on this timesheet. Add the line in the Databasics UI first.")
+        what = f"pay code {code} on the selected project" if code else "the selected project"
+        die(f"No line for {what} on this timesheet. Run `create-week` (project line) or `add-line --paycode CODE` "
+            "(other pay codes such as LV-01), or add it in the Databasics UI.")
     return ln
 
 
@@ -591,19 +740,32 @@ def build_parser():
     s.set_defaults(f=cmd_select_project, client=True)
     s = sub.add_parser("create-week"); s.add_argument("--date", required=True)
     s.set_defaults(f=cmd_create_week, client=True)
-    s = sub.add_parser("login"); s.set_defaults(f=cmd_login, client=True)
+    s = sub.add_parser("add-line"); s.add_argument("--date", required=True)
+    s.add_argument("--paycode", required=True, help="pay code of the extra line, e.g. LV-01 (Holiday)")
+    s.add_argument("--weeks", type=int, default=12, help="how far back to look for that pay code's ids")
+    s.set_defaults(f=cmd_add_line, client=True)
+    s = sub.add_parser("login")
+    s.add_argument("--remember", action="store_true",
+                   help="after a successful login, store the credentials in a private file for silent re-login")
+    s.add_argument("--forget", action="store_true", help="delete the stored credentials file")
+    s.set_defaults(f=cmd_login, client=True)
     s = sub.add_parser("check"); s.add_argument("--date"); s.set_defaults(f=cmd_check, client=True)
     s = sub.add_parser("week"); s.add_argument("--date"); s.set_defaults(f=cmd_week, client=True)
     s = sub.add_parser("projects"); s.add_argument("--weeks", type=int, default=3)
     s.set_defaults(f=cmd_projects, client=True)
     s = sub.add_parser("plan-hours"); s.add_argument("--date"); s.add_argument("--target", type=float)
     s.add_argument("--days", help="comma-separated ISO dates; default Mon-Fri of the period")
+    s.add_argument("--holidays", help="comma-separated ISO dates: reserve --holiday-hours on each, off the work days")
+    s.add_argument("--holiday-hours", type=float, default=8.0, help="hours per holiday day (default 8)")
+    s.add_argument("--daily-max", type=float, help="max hours on a work day (default: config daily_max)")
     s.set_defaults(f=cmd_plan_hours, client=True)
     s = sub.add_parser("set-hours"); s.add_argument("--date", required=True)
     s.add_argument("--line", type=int, help="default: the selected project's line")
+    s.add_argument("--paycode", help="use the selected project's line under this pay code (e.g. LV-01)")
     s.add_argument("--hours", type=float, required=True); s.set_defaults(f=cmd_set_hours, client=True)
     s = sub.add_parser("add-note"); s.add_argument("--date", required=True)
     s.add_argument("--line", type=int, help="default: the selected project's line")
+    s.add_argument("--paycode", help="use the selected project's line under this pay code (e.g. LV-01)")
     s.add_argument("--text", required=True); s.set_defaults(f=cmd_add_note, client=True)
     s = sub.add_parser("save-draft"); s.add_argument("--date"); s.set_defaults(f=cmd_save_draft, client=True)
     return ap
